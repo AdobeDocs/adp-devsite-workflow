@@ -65,7 +65,7 @@ jobs:
           BASE_REF: ${{ inputs.base_ref }}
         run: |
           CHANGED_MD=$(git diff --diff-filter=d --name-only "origin/${BASE_REF}...HEAD" | grep "^src/pages/.*\.md$" | tr '\n' ' ')
-          npx --yes github:AdobeDocs/adp-devsite-utils runLint -v $CHANGED_MD
+          npx --yes github:AdobeDocs/adp-devsite-utils#devsite-2791 runLint -v $CHANGED_MD
 
       - name: Save PR number
         if: always() && steps.filter.outputs.run_lint == 'true' && inputs.pr_number != 0

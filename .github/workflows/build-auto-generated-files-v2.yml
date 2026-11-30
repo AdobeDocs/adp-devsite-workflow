@@ -63,3 +63,17 @@ jobs:
       changelogPath: ${{ inputs.changelogPath }}
       feedPath: ${{ inputs.feedPath }}
     secrets: inherit
+
+  # Feeds for YAML changelogs (src/pages/**/changelog-*.yml|yaml) are found from the changed files,
+  # so this needs no changelogPath. It runs after build-rss-feed so the two never push at the same time.
+  build-yaml-rss-feed:
+    name: Build YAML RSS Feeds
+    needs: [build-site-metadata, build-rss-feed]
+    if: |
+      always() &&
+      github.repository != 'AdobeDocs/dev-docs-template'
+    uses: ./.github/workflows/build-yaml-rss-feed-v2.yml
+    with:
+      baseSha: ${{ inputs.baseSha }}
+      buildAll: ${{ inputs.buildAll }}
+    secrets: inherit

@@ -2,7 +2,8 @@
 name: Build YAML RSS Feeds
 # Builds an RSS feed for every changed YAML changelog under src/pages, i.e. files named
 # changelog-*.yml / changelog-*.yaml (e.g. src/pages/guides/changelog/changelog-data.yaml).
-# Only files with a top-level rssfeed key get a feed; any other changelog-* file is skipped.
+# Only files with a top-level rssfeed key get a feed. A changed changelog-* file without one (e.g. the
+# folder's settings) rebuilds the feeds in its folder, since the generator reads it for them.
 # Each feed is written where the changelog's `rssfeed` key points (see generate-rss-from-yaml.js)
 # and all feeds are committed in a single commit.
 on:
@@ -36,6 +37,11 @@ on:
 jobs:
   build-yaml-rss-feed:
     runs-on: ubuntu-latest
+    # One feed build per branch at a time: an overlapping deploy waits for the running one, then builds
+    # from the latest content, so an older run can never push a stale feed over a newer one.
+    concurrency:
+      group: build-yaml-rss-feed-${{ github.repository }}-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: read
     steps:
@@ -54,28 +60,47 @@ jobs:
         run: |
           # changelog-*.yml / changelog-*.yaml anywhere under src/pages
           name_re='(^|/)changelog-[^/]*\.ya?ml$'
-          # A top-level, non-empty rssfeed key, e.g. rssfeed: "/changelog/feed.xml"
-          rssfeed_re="^rssfeed[[:space:]]*:[[:space:]]*(\"[^\"]+\"|'[^']+'|[^\"'[:space:]#])"
+          # A top-level, non-empty rssfeed key, plain or quoted, e.g. rssfeed: "/changelog/feed.xml" or "rssfeed": ...
+          rssfeed_re="^(rssfeed|\"rssfeed\"|'rssfeed')[[:space:]]*:[[:space:]]*(\"[^\"]+\"|'[^']+'|[^\"'[:space:]#])"
 
-          # Look at every file on a full build or without a usable base SHA (first run, force push, new branch)
-          if [ "$BUILD_ALL" = "true" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-            candidates=$(git ls-files -- 'src/pages')
-          else
-            # Added, modified and renamed files only: a deleted changelog has nothing to build
-            candidates=$(git diff --name-only --diff-filter=d "$BASE_SHA" HEAD -- 'src/pages')
-          fi
+          has_rssfeed() { [ -f "$1" ] && grep -qE "$rssfeed_re" "$1"; }
+
+          # Every changelog-* file in the repo
+          all_changelogs=$(git ls-files -- 'src/pages' | { grep -iE "$name_re" || true; })
 
           : > "$CHANGELOG_LIST_FILE"
-          changelogs=$(printf '%s\n' "$candidates" | { grep -iE "$name_re" || true; })
+          # Look at every file on a full build or without a usable base SHA (first run, force push, new branch)
+          full_build=false
+          if [ "$BUILD_ALL" = "true" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            full_build=true
+            changed=$all_changelogs
+          else
+            # Added, modified and renamed files only: a deleted changelog has nothing to build
+            changed=$(git diff --name-only --diff-filter=d "$BASE_SHA" HEAD -- 'src/pages' | { grep -iE "$name_re" || true; })
+          fi
+
           while IFS= read -r file; do
             [ -n "$file" ] && [ -f "$file" ] || continue
-            # Only files that say where their feed goes get one; any other changelog-* file is skipped
-            if grep -qE "$rssfeed_re" "$file"; then
+            if has_rssfeed "$file"; then
               echo "$file" >> "$CHANGELOG_LIST_FILE"
-            else
+            elif [ "$full_build" = "true" ]; then
+              # A full build already includes every feed
               echo "Skipping $file - no rssfeed key"
+            else
+              # A changed changelog-* file without rssfeed (e.g. the folder's settings file) is read by the
+              # generator for the changelogs next to it, so rebuild the feeds in the same folder
+              dir=$(dirname "$file")
+              siblings=0
+              while IFS= read -r sibling; do
+                [ -n "$sibling" ] && [ "$(dirname "$sibling")" = "$dir" ] && has_rssfeed "$sibling" || continue
+                echo "$sibling" >> "$CHANGELOG_LIST_FILE"
+                siblings=$((siblings + 1))
+              done <<< "$all_changelogs"
+              echo "$file has no rssfeed key - rebuilding $siblings feed(s) in $dir"
             fi
-          done <<< "$changelogs"
+          done <<< "$changed"
+
+          sort -u -o "$CHANGELOG_LIST_FILE" "$CHANGELOG_LIST_FILE"
 
           count=$(grep -c . "$CHANGELOG_LIST_FILE" || true)
           echo "YAML changelogs to build - $count"
@@ -103,6 +128,18 @@ jobs:
           client-id: ${{ secrets.ADP_DEVSITE_APP_ID }}
           private-key: ${{ secrets.ADP_DEVSITE_APP_PRIVATE_KEY }}
 
+      - name: Pull latest commits
+        if: steps.changed-changelogs.outputs.changed == 'true'
+        id: built-from
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}"
+          # Earlier jobs in the deploy chain may have pushed; build from the branch as it is now
+          git pull origin "${GITHUB_REF#refs/heads/}" --ff-only
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Generate RSS feeds from YAML changelogs
         if: steps.changed-changelogs.outputs.changed == 'true'
         id: feeds
@@ -119,23 +156,40 @@ jobs:
             const path = require('path');
             const { getYamlChangeLogXmlContent } = require('./scripts/generate-rss-from-yaml.js');
             const { owner, repo } = context.repo;
-            const { GITHUB_TOKEN, FEED_PATH, BRANCH, CHANGELOG_LIST_FILE, FEEDS_DIR, FEED_LIST_FILE } = process.env;
+            const { GITHUB_TOKEN, BRANCH, CHANGELOG_LIST_FILE, FEEDS_DIR, FEED_LIST_FILE } = process.env;
+            const ATTEMPTS = 3;
 
             const changelogs = fs.readFileSync(CHANGELOG_LIST_FILE, 'utf8').split('\n').map(line => line.trim()).filter(Boolean);
             // feed path -> changelog it was built from
             const feeds = new Map();
+            const failed = [];
+
+            // The script returns null when a fetch fails, so a null result is retried like an error
+            async function generate(changelogPath) {
+              let lastError = 'no feed content was generated';
+              for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+                try {
+                  const result = await getYamlChangeLogXmlContent(owner, repo, GITHUB_TOKEN, changelogPath, undefined, BRANCH);
+                  if (result && result.xmlContent) return result;
+                } catch (error) {
+                  lastError = error.message;
+                }
+                if (attempt < ATTEMPTS) {
+                  console.log(`${changelogPath}: attempt ${attempt} failed (${lastError}), retrying`);
+                  await new Promise(resolve => setTimeout(resolve, attempt * 5000));
+                }
+              }
+              throw new Error(lastError);
+            }
 
             for (const changelogPath of changelogs) {
               let result;
               try {
-                result = await getYamlChangeLogXmlContent(owner, repo, GITHUB_TOKEN, changelogPath, FEED_PATH, BRANCH);
+                result = await generate(changelogPath);
               } catch (error) {
-                // A bad `rssfeed` value in one changelog should not block the other feeds
+                // Keep building the other feeds; the run is failed at the end so the error is not missed
                 core.error(`${changelogPath}: ${error.message}`, { file: changelogPath });
-                continue;
-              }
-              if (!result || !result.xmlContent) {
-                console.log(`No feed content generated from ${changelogPath}. Skipping.`);
+                failed.push(changelogPath);
                 continue;
               }
 
@@ -156,25 +210,51 @@ jobs:
 
             fs.writeFileSync(FEED_LIST_FILE, [...feeds.keys()].map(feedPath => `${feedPath}\n`).join(''), 'utf8');
             core.setOutput('has_content', feeds.size > 0 ? 'true' : 'false');
+            core.setOutput('failed', failed.join(', '));
 
       - name: Place feed files, commit and push if changed
         if: steps.feeds.outputs.has_content == 'true'
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          BUILT_FROM: ${{ steps.built-from.outputs.sha }}
           FEEDS_DIR: ${{ runner.temp }}/yaml-feeds
           FEED_LIST_FILE: ${{ runner.temp }}/yaml-feeds.txt
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}"
-          # Pull first so the generated feeds always overwrite whatever is on the branch
-          git pull origin "${GITHUB_REF#refs/heads/}" --ff-only
+          name_re='(^|/)changelog-[^/]*\.ya?ml$'
+
           while IFS= read -r feed; do
             [ -n "$feed" ] || continue
             mkdir -p "$(dirname "$feed")"
             cp "$FEEDS_DIR/$feed" "$feed"
             git add -- "$feed"
           done < "$FEED_LIST_FILE"
-          git diff --cached --quiet || git commit -m "chore: auto-generate rss feed from yaml changelog"
-          git push
+          if git diff --cached --quiet; then
+            echo "Feeds are up to date"
+            exit 0
+          fi
+          git commit -m "chore: auto-generate rss feed from yaml changelog"
+
+          # Push only if no changelog changed after the commit the feeds were built from; otherwise these
+          # feeds may be stale and the newer run (queued behind this one) builds them from the newer content
+          for attempt in 1 2 3; do
+            git push origin "HEAD:${BRANCH}" && exit 0
+            git fetch origin "$BRANCH"
+            if git diff --name-only "$BUILT_FROM" FETCH_HEAD -- 'src/pages' | grep -qiE "$name_re"; then
+              echo "::warning::A changelog changed on ${BRANCH} while the feeds were built; not pushing possibly stale feeds. The newer run rebuilds them."
+              exit 0
+            fi
+            # Only unrelated commits landed (e.g. another auto-generated file); put the feed commit on top
+            git rebase FETCH_HEAD
+          done
+          echo "::error::Could not push the generated feeds to ${BRANCH}"
+          exit 1
+
+      - name: Fail if a feed could not be generated
+        if: steps.feeds.outputs.failed != ''
+        env:
+          FAILED: ${{ steps.feeds.outputs.failed }}
+        run: |
+          echo "::error::Could not generate the RSS feed for: ${FAILED}. The other feeds were still committed."
+          exit 1

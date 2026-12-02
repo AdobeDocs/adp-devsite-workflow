@@ -208,7 +208,8 @@ jobs:
               console.log(`${changelogPath} -> ${feedPath}`);
             }
 
-            fs.writeFileSync(FEED_LIST_FILE, [...feeds.keys()].map(feedPath => `${feedPath}\n`).join(''), 'utf8');
+            // "<feed path>\t<changelog it was built from>" per line, so the push step can tell which feeds a newer commit affects
+            fs.writeFileSync(FEED_LIST_FILE, [...feeds].map(([feedPath, changelogPath]) => `${feedPath}\t${changelogPath}\n`).join(''), 'utf8');
             core.setOutput('has_content', feeds.size > 0 ? 'true' : 'false');
             core.setOutput('failed', failed.join(', '));
 
@@ -223,30 +224,48 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           name_re='(^|/)changelog-[^/]*\.ya?ml$'
+          rssfeed_re="^(rssfeed|\"rssfeed\"|'rssfeed')[[:space:]]*:[[:space:]]*(\"[^\"]+\"|'[^']+'|[^\"'[:space:]#])"
 
-          while IFS= read -r feed; do
-            [ -n "$feed" ] || continue
-            mkdir -p "$(dirname "$feed")"
-            cp "$FEEDS_DIR/$feed" "$feed"
-            git add -- "$feed"
-          done < "$FEED_LIST_FILE"
-          if git diff --cached --quiet; then
-            echo "Feeds are up to date"
-            exit 0
-          fi
-          git commit -m "chore: auto-generate rss feed from yaml changelog"
+          # A feed is stale when, since the commit it was built from, its own changelog changed or a changelog-*
+          # file without rssfeed in the same folder (e.g. its settings) changed. Either change is in the newer
+          # run's own changed-file range, so that run rebuilds exactly those feeds; every other feed is still
+          # correct and is pushed now, so no changelog is left without an updated feed.
+          # Sets stale_by to the changed file that makes the feed stale
+          is_stale() {
+            local source=$1 file
+            while IFS= read -r file; do
+              [ -n "$file" ] || continue
+              stale_by=$file
+              [ "$file" = "$source" ] && return 0
+              [ "$(dirname "$file")" = "$(dirname "$source")" ] && ! { [ -f "$file" ] && grep -qE "$rssfeed_re" "$file"; } && return 0
+            done <<< "$changed_since_build"
+            return 1
+          }
 
-          # Push only if no changelog changed after the commit the feeds were built from; otherwise these
-          # feeds may be stale and the newer run (queued behind this one) builds them from the newer content
           for attempt in 1 2 3; do
-            git push origin "HEAD:${BRANCH}" && exit 0
-            git fetch origin "$BRANCH"
-            if git diff --name-only "$BUILT_FROM" FETCH_HEAD -- 'src/pages' | grep -qiE "$name_re"; then
-              echo "::warning::A changelog changed on ${BRANCH} while the feeds were built; not pushing possibly stale feeds. The newer run rebuilds them."
+            # Empty on the first attempt: HEAD is still the commit the feeds were built from
+            changed_since_build=$(git diff --name-only "$BUILT_FROM" HEAD -- 'src/pages' | { grep -iE "$name_re" || true; })
+            while IFS=$'\t' read -r feed source; do
+              [ -n "$feed" ] || continue
+              if is_stale "$source"; then
+                echo "::warning::${stale_by} changed on ${BRANCH} while ${feed} was built from ${source}; not pushing it. The newer run rebuilds it."
+                continue
+              fi
+              mkdir -p "$(dirname "$feed")"
+              cp "$FEEDS_DIR/$feed" "$feed"
+              git add -- "$feed"
+            done < "$FEED_LIST_FILE"
+
+            if git diff --cached --quiet; then
+              echo "Feeds are up to date"
               exit 0
             fi
-            # Only unrelated commits landed (e.g. another auto-generated file); put the feed commit on top
-            git rebase FETCH_HEAD
+            git commit -m "chore: auto-generate rss feed from yaml changelog"
+            git push origin "HEAD:${BRANCH}" && exit 0
+
+            # Someone pushed meanwhile: start again on top of the branch and re-check which feeds are stale
+            git fetch origin "$BRANCH"
+            git reset --hard FETCH_HEAD
           done
           echo "::error::Could not push the generated feeds to ${BRANCH}"
           exit 1

@@ -16,6 +16,8 @@ on:
       - 'src/pages/changelog-*.yaml'
       - 'src/pages/**/changelog-*.yml'
       - 'src/pages/**/changelog-*.yaml'
+      # The site's path prefix, which every feed link is built from
+      - 'src/pages/config.md'
   workflow_dispatch:
     inputs:
       buildAll:
@@ -51,10 +53,61 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.ADP_DEVSITE_APP_ID }}
+          private-key: ${{ secrets.ADP_DEVSITE_APP_PRIVATE_KEY }}
+
+      # The commit to diff from. A caller (the deploy chain) passes the last successful deploy. Otherwise use
+      # the commit of this workflow's last successful run on the branch, not github.event.before: a run that
+      # the concurrency group replaced, or that failed, never succeeded, so its pushes stay in the range.
+      - name: Find base commit
+        id: base
+        uses: actions/github-script@v8
+        env:
+          INPUT_BASE_SHA: ${{ inputs.baseSha }}
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const given = (process.env.INPUT_BASE_SHA || '').trim();
+            if (given) {
+              console.log(`Base commit from the caller - ${given}`);
+              core.setOutput('sha', given);
+              return;
+            }
+
+            const branch = context.ref.replace(/^refs\/heads\//, '');
+            // e.g. "AdobeDocs/repo/.github/workflows/build-yaml-rss-feed-v2.yml@refs/heads/main"
+            const workflowFile = (process.env.GITHUB_WORKFLOW_REF || '').match(/\.github\/workflows\/([^@]+)@/)?.[1];
+            if (workflowFile) {
+              try {
+                const { data } = await github.rest.actions.listWorkflowRuns({
+                  ...context.repo, workflow_id: workflowFile, branch, status: 'success', per_page: 1,
+                });
+                const lastRun = data.workflow_runs[0];
+                if (lastRun) {
+                  console.log(`Base commit from the last successful run (${lastRun.html_url}) - ${lastRun.head_sha}`);
+                  core.setOutput('sha', lastRun.head_sha);
+                  return;
+                }
+                console.log(`No successful ${workflowFile} run on ${branch} yet; every changelog is built.`);
+                core.setOutput('sha', '');
+                return;
+              } catch (error) {
+                core.warning(`Could not read earlier runs of ${workflowFile} (${error.message}); falling back to the push's previous commit.`);
+              }
+            }
+
+            const before = context.payload.before || '';
+            console.log(`Base commit from the push - ${before || '(none)'}`);
+            core.setOutput('sha', before);
+
       - name: Find changed YAML changelogs
         id: changed-changelogs
         env:
-          BASE_SHA: ${{ inputs.baseSha || github.event.before }}
+          BASE_SHA: ${{ steps.base.outputs.sha }}
           BUILD_ALL: ${{ inputs.buildAll }}
           CHANGELOG_LIST_FILE: ${{ runner.temp }}/yaml-changelogs.txt
         run: |
@@ -72,6 +125,11 @@ jobs:
           # Look at every file on a full build or without a usable base SHA (first run, force push, new branch)
           full_build=false
           if [ "$BUILD_ALL" = "true" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            full_build=true
+            changed=$all_changelogs
+          elif git diff --name-only "$BASE_SHA" HEAD -- 'src/pages/config.md' | grep -q .; then
+            # The generator builds every feed's links from the path prefix in config.md
+            echo "src/pages/config.md changed - rebuilding every feed"
             full_build=true
             changed=$all_changelogs
           else
@@ -119,14 +177,6 @@ jobs:
           path: scripts
           ref: main
           persist-credentials: false
-
-      - name: Generate GitHub App token
-        if: steps.changed-changelogs.outputs.changed == 'true'
-        id: app-token
-        uses: actions/create-github-app-token@v3
-        with:
-          client-id: ${{ secrets.ADP_DEVSITE_APP_ID }}
-          private-key: ${{ secrets.ADP_DEVSITE_APP_PRIVATE_KEY }}
 
       - name: Pull latest commits
         if: steps.changed-changelogs.outputs.changed == 'true'
@@ -226,16 +276,18 @@ jobs:
           name_re='(^|/)changelog-[^/]*\.ya?ml$'
           rssfeed_re="^(rssfeed|\"rssfeed\"|'rssfeed')[[:space:]]*:[[:space:]]*(\"[^\"]+\"|'[^']+'|[^\"'[:space:]#])"
 
-          # A feed is stale when, since the commit it was built from, its own changelog changed or a changelog-*
-          # file without rssfeed in the same folder (e.g. its settings) changed. Either change is in the newer
-          # run's own changed-file range, so that run rebuilds exactly those feeds; every other feed is still
-          # correct and is pushed now, so no changelog is left without an updated feed.
+          # A feed is stale when, since the commit it was built from, its own changelog changed, a changelog-*
+          # file without rssfeed in the same folder (e.g. its settings) changed, or config.md (the path prefix
+          # in every feed link) changed. Each of these is in the newer run's own changed-file range, so that run
+          # rebuilds exactly those feeds; every other feed is still correct and is pushed now, so no changelog
+          # is left without an updated feed.
           # Sets stale_by to the changed file that makes the feed stale
           is_stale() {
             local source=$1 file
             while IFS= read -r file; do
               [ -n "$file" ] || continue
               stale_by=$file
+              [ "$file" = "src/pages/config.md" ] && return 0
               [ "$file" = "$source" ] && return 0
               [ "$(dirname "$file")" = "$(dirname "$source")" ] && ! { [ -f "$file" ] && grep -qE "$rssfeed_re" "$file"; } && return 0
             done <<< "$changed_since_build"
@@ -244,7 +296,7 @@ jobs:
 
           for attempt in 1 2 3; do
             # Empty on the first attempt: HEAD is still the commit the feeds were built from
-            changed_since_build=$(git diff --name-only "$BUILT_FROM" HEAD -- 'src/pages' | { grep -iE "$name_re" || true; })
+            changed_since_build=$(git diff --name-only "$BUILT_FROM" HEAD -- 'src/pages' | { grep -iE "$name_re|^src/pages/config\.md$" || true; })
             while IFS=$'\t' read -r feed source; do
               [ -n "$feed" ] || continue
               if is_stale "$source"; then
@@ -257,7 +309,7 @@ jobs:
             done < "$FEED_LIST_FILE"
 
             if git diff --cached --quiet; then
-              echo "Feeds are up to date"
+              echo "No feed changes to push"
               exit 0
             fi
             git commit -m "chore: auto-generate rss feed from yaml changelog"

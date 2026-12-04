@@ -175,7 +175,7 @@ jobs:
         with:
           repository: AdobeDocs/adp-devsite-scripts
           path: scripts
-          ref: main
+          ref: rss-feed-from-yaml
           persist-credentials: false
 
       - name: Pull latest commits

@@ -17,9 +17,6 @@ on:
         required: true
         type: string
 
-permissions:
-  pull-requests: write
-
 jobs:
   # Only post a comment for pull_request events — push and other
   # events do not have a PR to comment on.
